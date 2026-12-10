@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 from typing import Any, Callable
 
@@ -15,6 +17,7 @@ from app.formatters import (
     format_slots,
     humanize_identifier,
 )
+from app.llm_client import LLM_CLIENT
 from app.models import ReplyRequest, ReplyResponse, TickAction
 from app.store import InMemoryStore
 from app.strategies import Decision
@@ -28,6 +31,11 @@ AUTO_REPLY_PATTERNS = (
 )
 STOP_PATTERNS = ("stop", "unsubscribe", "opt out", "opt-out", "not interested", "don't message", "do not message", "useless", "spam")
 COMMIT_PATTERNS = ("yes", "ok", "okay", "go ahead", "let's do it", "lets do it", "confirm", "send")
+VALID_CTAS = {"open_ended", "binary_yes_no", "binary_confirm_cancel", "multi_choice_slot", "none"}
+URL_PATTERN = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+SNAKE_CASE_PATTERN = re.compile(r"\b[a-z]+_[a-z0-9_]+\b")
+ISO_TIMESTAMP_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
+QUALIFYING_PATTERN = re.compile(r"\b(would you|do you|can you tell|what if|how about)\b", re.IGNORECASE)
 
 
 def compose_action_from_decision(
@@ -42,8 +50,91 @@ def compose_action_from_decision(
     if suppression_key and suppression_key in store.used_suppression_keys:
         return None
 
-    body = clean_body(render_body(decision, trigger, merchant, category, customer), category)
     conversation_id = f"conv_{decision.merchant_id}_{decision.trigger_id}"
+    prior_bot_bodies = _prior_bot_bodies(store, conversation_id)
+    body, cta, rationale = _compose_outbound_content(
+        decision, trigger, merchant, category, customer, prior_bot_bodies
+    )
+    return _commit_action(store, decision, trigger, merchant, category, customer, conversation_id, body, cta, rationale)
+
+
+async def compose_actions_for_tick(
+    store: InMemoryStore,
+    decisions: list[Decision],
+    contexts_loader: Callable[[InMemoryStore, Decision], tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]],
+    tick_budget_seconds: float = 20.0,
+) -> list[TickAction]:
+    """Compose actions for a tick, running LLM calls concurrently with bounded budget."""
+    prepared: list[tuple[Decision, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None, str, set[str]]] = []
+    seen_suppression_keys: set[str] = set(store.used_suppression_keys)
+
+    for decision in decisions:
+        trigger, merchant, category, customer = contexts_loader(store, decision)
+        suppression_key = str(trigger.get("suppression_key") or "")
+        if suppression_key and suppression_key in seen_suppression_keys:
+            continue
+        if suppression_key:
+            seen_suppression_keys.add(suppression_key)
+        conversation_id = f"conv_{decision.merchant_id}_{decision.trigger_id}"
+        prepared.append((decision, trigger, merchant, category, customer, conversation_id, _prior_bot_bodies(store, conversation_id)))
+
+    if not prepared:
+        return []
+
+    semaphore = asyncio.Semaphore(5)
+
+    async def _compose_one(item: tuple[Decision, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None, str, set[str]]) -> tuple[str, str, str]:
+        decision, trigger, merchant, category, customer, _, prior_bodies = item
+        async with semaphore:
+            return await asyncio.to_thread(
+                _compose_outbound_content,
+                decision,
+                trigger,
+                merchant,
+                category,
+                customer,
+                prior_bodies,
+            )
+
+    try:
+        rendered = await asyncio.wait_for(
+            asyncio.gather(*[_compose_one(item) for item in prepared]),
+            timeout=tick_budget_seconds,
+        )
+    except TimeoutError:
+        rendered = [
+            (
+                clean_body(render_body(decision, trigger, merchant, category, customer), category),
+                decision.cta,
+                render_rationale(decision, trigger),
+            )
+            for decision, trigger, merchant, category, customer, _, _ in prepared
+        ]
+
+    actions: list[TickAction] = []
+    for (decision, trigger, merchant, category, customer, conversation_id, _), (body, cta, rationale) in zip(prepared, rendered):
+        action = _commit_action(store, decision, trigger, merchant, category, customer, conversation_id, body, cta, rationale)
+        if action:
+            actions.append(action)
+    return actions
+
+
+def _commit_action(
+    store: InMemoryStore,
+    decision: Decision,
+    trigger: dict[str, Any],
+    merchant: dict[str, Any],
+    category: dict[str, Any],
+    customer: dict[str, Any] | None,
+    conversation_id: str,
+    body: str,
+    cta: str,
+    rationale: str,
+) -> TickAction | None:
+    suppression_key = trigger.get("suppression_key", "")
+    if suppression_key and suppression_key in store.used_suppression_keys:
+        return None
+
     action = TickAction(
         conversation_id=conversation_id,
         merchant_id=decision.merchant_id,
@@ -53,12 +144,19 @@ def compose_action_from_decision(
         template_name=_template_name(decision, customer),
         template_params=_template_params(decision, merchant, category, customer),
         body=body,
-        cta=decision.cta,
+        cta=cta,
         suppression_key=suppression_key,
-        rationale=render_rationale(decision, trigger),
+        rationale=rationale,
     )
-    store.used_suppression_keys.add(suppression_key)
+    if suppression_key:
+        store.used_suppression_keys.add(suppression_key)
     store.conversations.setdefault(conversation_id, []).append({"from": "bot", "body": body})
+    store.conversation_meta[conversation_id] = {
+        "merchant_id": decision.merchant_id,
+        "customer_id": decision.customer_id,
+        "trigger_id": decision.trigger_id,
+        "strategy": decision.strategy,
+    }
     return action
 
 
@@ -90,19 +188,282 @@ def compose_reply(store: InMemoryStore, req: ReplyRequest) -> ReplyResponse:
             return ReplyResponse(action="end", rationale="Same auto-reply repeated three times; ending the conversation.")
         return ReplyResponse(action="wait", wait_seconds=14400, rationale="Detected likely WhatsApp Business auto-reply; backing off.")
 
+    llm_reply = _compose_reply_with_llm(store, req, turns, normalized)
+    if llm_reply is not None:
+        if llm_reply.action == "send" and llm_reply.body:
+            turns.append({"from": "bot", "body": llm_reply.body})
+        return llm_reply
+
+    prior_bot_bodies = _prior_bot_bodies(store, req.conversation_id)
+
     if any(pattern in normalized for pattern in COMMIT_PATTERNS):
         body = "Great, I will move this forward. Reply CONFIRM and I will prepare the next draft from the context already shared."
+        body = _dedupe_reply_body(body, prior_bot_bodies, "Sending the finalized draft next based on your confirmation.")
         turns.append({"from": "bot", "body": body})
         return ReplyResponse(action="send", body=body, cta="binary_confirm_cancel", rationale="Merchant showed intent, so the next step switches to action instead of more qualification.")
 
     if "gst" in normalized or "tax" in normalized:
         body = "That part is better handled by your CA. For this Vera task, I can help with the profile, offer, post, or customer message already in progress."
+        body = _dedupe_reply_body(body, prior_bot_bodies, "Tax work is outside Vera's scope; let me know if you want to continue the active profile or post task.")
         turns.append({"from": "bot", "body": body})
         return ReplyResponse(action="send", body=body, cta="open_ended", rationale="Politely declined off-topic work and redirected to the active Vera scope.")
 
     body = "Understood. I will keep this simple: share one detail you want changed, and I will draft the next version."
+    body = _dedupe_reply_body(body, prior_bot_bodies, "Got it — tell me the exact edit you prefer and I will update the draft.")
     turns.append({"from": "bot", "body": body})
     return ReplyResponse(action="send", body=body, cta="open_ended", rationale="Acknowledged the reply and asked for the next concrete input.")
+
+
+def _compose_outbound_content(
+    decision: Decision,
+    trigger: dict[str, Any],
+    merchant: dict[str, Any],
+    category: dict[str, Any],
+    customer: dict[str, Any] | None,
+    prior_bot_bodies: set[str],
+) -> tuple[str, str, str]:
+    fallback_body = clean_body(render_body(decision, trigger, merchant, category, customer), category)
+    fallback_rationale = render_rationale(decision, trigger)
+
+    if not LLM_CLIENT.is_available():
+        return fallback_body, decision.cta, fallback_rationale
+
+    prompt = _build_outbound_prompt(decision, trigger, merchant, category, customer, fallback_body)
+    raw = LLM_CLIENT.chat(
+        [
+            {"role": "system", "content": OUTBOUND_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.0,
+        json_mode=True,
+    )
+    parsed = _extract_json_dict(raw)
+    if not parsed:
+        return fallback_body, decision.cta, fallback_rationale
+
+    candidate_body = _sanitize_generated_body(str(parsed.get("body") or ""), category)
+    if not _is_valid_outbound_body(candidate_body, prior_bot_bodies):
+        return fallback_body, decision.cta, fallback_rationale
+
+    raw_cta = str(parsed.get("cta") or "").strip()
+    cta = raw_cta if raw_cta in VALID_CTAS else decision.cta
+
+    raw_rationale = re.sub(r"\s+", " ", str(parsed.get("rationale") or "")).strip()
+    if not raw_rationale or SNAKE_CASE_PATTERN.search(raw_rationale):
+        rationale = fallback_rationale
+    else:
+        rationale = raw_rationale
+
+    return candidate_body, cta, rationale
+
+
+def _compose_reply_with_llm(
+    store: InMemoryStore,
+    req: ReplyRequest,
+    turns: list[dict[str, Any]],
+    normalized_message: str,
+) -> ReplyResponse | None:
+    if not normalized_message or not LLM_CLIENT.is_available():
+        return None
+
+    meta = store.conversation_meta.get(req.conversation_id, {})
+    merchant_id = req.merchant_id or meta.get("merchant_id")
+    customer_id = req.customer_id or meta.get("customer_id")
+    trigger_id = meta.get("trigger_id")
+
+    merchant = store.get_payload("merchant", merchant_id)
+    category = store.get_payload("category", merchant.get("category_slug")) if merchant else None
+    customer = store.get_payload("customer", customer_id) if customer_id else None
+    trigger = store.get_payload("trigger", trigger_id) if trigger_id else None
+
+    prompt = _build_reply_prompt(req, turns, merchant, category, trigger, customer)
+    raw = LLM_CLIENT.chat(
+        [
+            {"role": "system", "content": REPLY_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.0,
+        json_mode=True,
+    )
+    parsed = _extract_json_dict(raw)
+    if not parsed:
+        return None
+
+    action = str(parsed.get("action") or "").strip().lower()
+    rationale = re.sub(r"\s+", " ", str(parsed.get("rationale") or "")).strip()
+    if not rationale or SNAKE_CASE_PATTERN.search(rationale):
+        rationale = "Responded contextually based on conversation state and merchant context."
+
+    if action == "end":
+        return ReplyResponse(action="end", rationale=rationale)
+
+    if action == "wait":
+        wait_raw = parsed.get("wait_seconds")
+        wait_seconds = wait_raw if isinstance(wait_raw, int) and wait_raw > 0 else 14400
+        return ReplyResponse(action="wait", wait_seconds=wait_seconds, rationale=rationale)
+
+    if action != "send":
+        return None
+
+    prior_bot_bodies = _prior_bot_bodies(store, req.conversation_id)
+    body = _sanitize_generated_body(str(parsed.get("body") or ""), category)
+    if not _is_valid_outbound_body(body, prior_bot_bodies):
+        return None
+
+    if any(pattern in normalized_message for pattern in COMMIT_PATTERNS) and QUALIFYING_PATTERN.search(body):
+        return None
+
+    raw_cta = str(parsed.get("cta") or "").strip()
+    cta = raw_cta if raw_cta in VALID_CTAS else ("binary_confirm_cancel" if any(p in normalized_message for p in COMMIT_PATTERNS) else "open_ended")
+    return ReplyResponse(action="send", body=body, cta=cta, rationale=rationale)
+
+
+OUTBOUND_SYSTEM_PROMPT = """You are Vera, magicpin's WhatsApp merchant assistant (or drafting on behalf of a merchant when send_as is merchant_on_behalf).
+Compose ONE concise, high-impact WhatsApp message strictly grounded in the provided JSON context.
+
+Rules:
+1. SPECIFICITY: Anchor on verifiable facts from the context (exact numbers, dates, percentages, source citations, batch numbers, active offer prices, slot times, or aggregate counts). Never invent facts, prices, offers, citations, or competitors.
+2. CATEGORY FIT: Match the category voice, register, and allowed vocabulary. Never use taboo words or generic discount hype ("10% off") when service+price is present. For dentists, use "Dr." salutation and peer-clinical tone.
+3. MERCHANT/CUSTOMER FIT: Use owner first name or customer name when present, honor language preference (use natural Hindi-English mix when "hi-en mix" or "hi" is preferred), and leverage active offers or performance context.
+4. TRIGGER RELEVANCE: Make clear why you are messaging right now using the trigger payload.
+5. ENGAGEMENT COMPULSION: Use a compelling hook (loss aversion, reciprocity, social proof, effort externalization, curiosity) and end with ONE clear low-friction CTA. Include "or STOP to opt out" on customer-facing messages.
+6. FORMATTING: No URLs, no snake_case identifiers, no raw ISO timestamps (use human dates like "28 Apr 2026"). Concise WhatsApp length (1-4 sentences).
+
+Respond ONLY with valid JSON:
+{"body": "<message text>", "cta": "<open_ended|binary_yes_no|binary_confirm_cancel|multi_choice_slot|none>", "rationale": "<1 concise sentence explaining facts used and why>"}"""
+
+
+REPLY_SYSTEM_PROMPT = """You are Vera handling an ongoing WhatsApp conversation reply.
+Analyze the conversation history, merchant/category/trigger/customer context, and the latest message.
+
+Rules:
+1. INTENT TRANSITION: If the merchant says yes / let's do it / go ahead / interested, switch IMMEDIATELY to action mode (deliver the draft, concrete next step, or confirmation). NEVER ask another qualifying question.
+2. OFF-TOPIC: If asked unrelated questions (e.g., GST/tax filing), politely decline and redirect back to the active Vera task.
+3. STOP / HOSTILE: If the user asks to stop, opts out, or shows clear hostility, return action="end".
+4. GROUNDING & FORMAT: Never invent facts. Never include URLs, snake_case identifiers, or repeat an earlier bot message verbatim.
+
+Respond ONLY with valid JSON:
+{"action": "<send|wait|end>", "body": "<message text if send, else null>", "cta": "<open_ended|binary_yes_no|binary_confirm_cancel|multi_choice_slot|none if send>", "wait_seconds": <integer if wait, else null>, "rationale": "<1 concise sentence>"}"""
+
+
+def _build_outbound_prompt(
+    decision: Decision,
+    trigger: dict[str, Any],
+    merchant: dict[str, Any],
+    category: dict[str, Any],
+    customer: dict[str, Any] | None,
+    reference_draft: str,
+) -> str:
+    digest_item = None
+    payload = trigger.get("payload") or {}
+    item_id = payload.get("top_item_id") or payload.get("digest_item_id")
+    if item_id:
+        digest_item = _digest_item(category, item_id)
+
+    context_summary = {
+        "send_as": "merchant_on_behalf" if decision.customer_id else "vera",
+        "recommended_strategy": decision.strategy,
+        "recommended_cta": decision.cta,
+        "selected_facts": [{"label": f.label, "value": f.value} for f in decision.selected_facts],
+        "category": {
+            "slug": category.get("slug"),
+            "voice": category.get("voice"),
+            "peer_stats": category.get("peer_stats"),
+            "matched_digest_item": digest_item,
+        },
+        "merchant": {
+            "name": (merchant.get("identity") or {}).get("name"),
+            "owner_first_name": (merchant.get("identity") or {}).get("owner_first_name"),
+            "locality": (merchant.get("identity") or {}).get("locality"),
+            "city": (merchant.get("identity") or {}).get("city"),
+            "languages": (merchant.get("identity") or {}).get("languages"),
+            "subscription": merchant.get("subscription"),
+            "performance": merchant.get("performance"),
+            "active_offers": active_offer_titles(merchant, limit=3),
+            "customer_aggregate": merchant.get("customer_aggregate"),
+            "signals": merchant.get("signals"),
+        },
+        "trigger": {
+            "kind": trigger.get("kind"),
+            "source": trigger.get("source"),
+            "urgency": trigger.get("urgency"),
+            "payload": payload,
+        },
+        "customer": customer,
+        "grounded_reference_draft": reference_draft,
+    }
+    return f"Compose the outbound WhatsApp message from this 4-context payload:\n{json.dumps(context_summary, ensure_ascii=False)}"
+
+
+def _build_reply_prompt(
+    req: ReplyRequest,
+    turns: list[dict[str, Any]],
+    merchant: dict[str, Any] | None,
+    category: dict[str, Any] | None,
+    trigger: dict[str, Any] | None,
+    customer: dict[str, Any] | None,
+) -> str:
+    payload = {
+        "conversation_id": req.conversation_id,
+        "from_role": req.from_role,
+        "turn_number": req.turn_number,
+        "latest_message": req.message,
+        "conversation_history": turns[-8:],
+        "category": {"slug": category.get("slug"), "voice": category.get("voice")} if category else None,
+        "merchant": {
+            "name": (merchant.get("identity") or {}).get("name"),
+            "owner_first_name": (merchant.get("identity") or {}).get("owner_first_name"),
+            "languages": (merchant.get("identity") or {}).get("languages"),
+            "active_offers": active_offer_titles(merchant, limit=3),
+            "customer_aggregate": merchant.get("customer_aggregate"),
+        }
+        if merchant
+        else None,
+        "trigger": {"kind": trigger.get("kind"), "payload": trigger.get("payload")} if trigger else None,
+        "customer": customer,
+    }
+    return f"Decide the next reply action for this conversation:\n{json.dumps(payload, ensure_ascii=False)}"
+
+
+def _extract_json_dict(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    match = re.search(r"\{[\s\S]*\}", raw)
+    if not match:
+        return None
+    try:
+        parsed = json.loads(match.group())
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _sanitize_generated_body(body: str, category: dict[str, Any] | None) -> str:
+    without_urls = URL_PATTERN.sub("", body)
+    return clean_body(without_urls, category)
+
+
+def _is_valid_outbound_body(body: str, prior_bot_bodies: set[str]) -> bool:
+    if not body or len(body) > 900:
+        return False
+    if _normalize(body) in prior_bot_bodies:
+        return False
+    if SNAKE_CASE_PATTERN.search(body):
+        return False
+    if ISO_TIMESTAMP_PATTERN.search(body):
+        return False
+    return True
+
+
+def _prior_bot_bodies(store: InMemoryStore, conversation_id: str) -> set[str]:
+    turns = store.conversations.get(conversation_id, [])
+    return {_normalize(turn.get("body", "")) for turn in turns if turn.get("from") == "bot" and turn.get("body")}
+
+
+def _dedupe_reply_body(body: str, prior_bot_bodies: set[str], alternate: str) -> str:
+    if _normalize(body) in prior_bot_bodies:
+        return alternate
+    return body
 
 
 def render_body(

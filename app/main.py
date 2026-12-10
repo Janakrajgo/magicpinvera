@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import os
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from app.composer import compose_action_from_decision, compose_reply
+from app.composer import compose_actions_for_tick, compose_reply
+from app.llm_client import LLM_CLIENT
 from app.models import (
     ContextAcceptedResponse,
     ContextPushRequest,
@@ -17,8 +19,8 @@ from app.models import (
     TickRequest,
     TickResponse,
 )
-from app.store import STORE, VALID_SCOPES
 from app.signal_engine import contexts_for_decision, decisions_for_tick
+from app.store import STORE, VALID_SCOPES
 
 
 app = FastAPI(title="magicpin Vera Challenge Bot", version="0.1.0")
@@ -32,12 +34,12 @@ async def healthz() -> HealthResponse:
 @app.get("/v1/metadata", response_model=MetadataResponse)
 async def metadata() -> MetadataResponse:
     return MetadataResponse(
-        team_name=os.getenv("TEAM_NAME", "magicpin-vera-deterministic-bot"),
+        team_name=os.getenv("TEAM_NAME", "magicpin-vera-ollama-bot"),
         team_members=["Abhinav Sinha"],
-        model="deterministic-python-no-llm",
-        approach="FastAPI bot with in-memory versioned contexts, deterministic signal ranking, quality gates, category-aware templates, suppression, and reply state handling.",
+        model=f"ollama-cloud/{LLM_CLIENT.model}",
+        approach="FastAPI bot using Ollama Cloud 4-context LLM composition with deterministic signal ranking, quality gates, post-LLM validation, suppression, and deterministic fallback.",
         contact_email=os.getenv("CONTACT_EMAIL", ""),
-        version="0.6.0",
+        version="0.7.0",
         submitted_at="2026-09-27T00:00:00Z",
     )
 
@@ -65,15 +67,11 @@ async def push_context(req: ContextPushRequest):
 
 @app.post("/v1/tick", response_model=TickResponse)
 async def tick(req: TickRequest) -> TickResponse:
-    actions = []
-    for decision in decisions_for_tick(STORE, req.available_triggers, limit=20, now=req.now):
-        trigger, merchant, category, customer = contexts_for_decision(STORE, decision)
-        action = compose_action_from_decision(STORE, decision, trigger, merchant, category, customer)
-        if action:
-            actions.append(action)
+    decisions = decisions_for_tick(STORE, req.available_triggers, limit=20, now=req.now)
+    actions = await compose_actions_for_tick(STORE, decisions, contexts_for_decision)
     return TickResponse(actions=actions)
 
 
 @app.post("/v1/reply", response_model=ReplyResponse)
 async def reply(req: ReplyRequest) -> ReplyResponse:
-    return compose_reply(STORE, req)
+    return await asyncio.to_thread(compose_reply, STORE, req)

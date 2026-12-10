@@ -22,12 +22,14 @@ class InMemoryStore:
     started_at: float = field(default_factory=time.time)
     contexts: dict[tuple[str, str], StoredContext] = field(default_factory=dict)
     conversations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    conversation_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
     used_suppression_keys: set[str] = field(default_factory=set)
 
     def clear(self) -> None:
         self.started_at = time.time()
         self.contexts.clear()
         self.conversations.clear()
+        self.conversation_meta.clear()
         self.used_suppression_keys.clear()
 
     def now_utc(self) -> datetime:

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: magicpin-vera-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /v1/healthz
+    envVars:
+      - key: OLLAMA_API_KEY
+        sync: false
+      - key: OLLAMA_MODEL
+        value: gemma4:31b
+      - key: OLLAMA_CLOUD_URL
+        value: https://ollama.com
+      - key: USE_LLM
+        value: "true"
+      - key: TEAM_NAME
+        value: magicpin-vera-ollama-bot
+      - key: CONTACT_EMAIL
+        sync: false

@@ -16,33 +16,34 @@ That's it!
 Author: magicpin AI Challenge Team
 """
 
+import os
+
 # =============================================================================
 # ██████  CONFIGURATION - EDIT THIS SECTION ██████
 # =============================================================================
 
 # Your bot's URL (where your bot is running)
-BOT_URL = "http://localhost:8080"
+BOT_URL = os.getenv("BOT_URL", "http://localhost:8080")
 
-# Choose your LLM provider: "openai", "anthropic", "gemini", "deepseek", "groq", "ollama", "openrouter"
-LLM_PROVIDER = "gemini"
+# Choose your LLM provider: "openai", "anthropic", "gemini", "deepseek", "groq", "ollama", "ollama_cloud", "openrouter"
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama_cloud")
 
-# Your API key (paste your key here)
-LLM_API_KEY = ""  # <-- PUT YOUR API KEY HERE
+# Your API key (set OLLAMA_API_KEY / LLM_API_KEY env var or paste locally without committing)
+LLM_API_KEY = os.getenv("LLM_API_KEY") or os.getenv("OLLAMA_API_KEY", "")
 
 # Model to use (leave empty for default, or specify like "gpt-4o", "claude-3-5-sonnet-20241022", etc.)
-LLM_MODEL = "gemini-3.5-flash-lite"  # <-- Optional: specify model or leave empty for default
+LLM_MODEL = os.getenv("LLM_MODEL", "gemma4:31b")
 
-# For Ollama only: local server URL
-OLLAMA_URL = "http://localhost:11434"
+# For Ollama / Ollama Cloud: local or cloud server URL
+OLLAMA_URL = os.getenv("OLLAMA_CLOUD_URL", "https://ollama.com")
 
 # Which test to run by default
-TEST_SCENARIO = "full_evaluation"  # Options: warmup, phase2_short, auto_reply_hell, intent_transition, hostile, all, full_evaluation
+TEST_SCENARIO = "hostile"  # Options: warmup, phase2_short, auto_reply_hell, intent_transition, hostile, all, full_evaluation
 
 # =============================================================================
 # ██████  END OF CONFIGURATION - DON'T EDIT BELOW THIS LINE ██████
 # =============================================================================
 
-import os
 import sys
 import json
 import time
@@ -279,14 +280,37 @@ class GroqProvider(LLMProvider):
 
 
 class OllamaProvider(LLMProvider):
-    def __init__(self, model: str = "", api_url: str = ""):
+    def __init__(self, model: str = "", api_url: str = "", api_key: str = ""):
         self.model = model or "llama3"
-        self.api_url = api_url or "http://localhost:11434"
+        self.api_url = (api_url or "http://localhost:11434").rstrip("/")
+        self.api_key = api_key
 
     def name(self) -> str:
         return f"Ollama ({self.model})"
 
     def complete(self, prompt: str, system: str = None) -> str:
+        if self.api_key or "ollama.com" in self.api_url:
+            messages = []
+            if system:
+                messages.append({"role": "system", "content": system})
+            messages.append({"role": "user", "content": prompt})
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            req = urlrequest.Request(
+                f"{self.api_url}/api/chat",
+                data=json.dumps({
+                    "model": self.model,
+                    "messages": messages,
+                    "stream": False,
+                    "options": {"temperature": 0.2},
+                }).encode("utf-8"),
+                headers=headers,
+            )
+            resp = urlrequest.urlopen(req, timeout=90)
+            data = json.loads(resp.read().decode("utf-8"))
+            return data["message"]["content"]
+
         full_prompt = f"{system}\n\n{prompt}" if system else prompt
         req = urlrequest.Request(
             f"{self.api_url}/api/generate",
@@ -297,6 +321,18 @@ class OllamaProvider(LLMProvider):
         resp = urlrequest.urlopen(req, timeout=90)
         data = json.loads(resp.read().decode("utf-8"))
         return data["response"]
+
+
+class OllamaCloudProvider(OllamaProvider):
+    def __init__(self, api_key: str, model: str = "", api_url: str = ""):
+        super().__init__(
+            model=model or "gemma4:31b",
+            api_url=api_url or "https://ollama.com",
+            api_key=api_key,
+        )
+
+    def name(self) -> str:
+        return f"Ollama Cloud ({self.model})"
 
 
 class OpenRouterProvider(LLMProvider):
@@ -333,7 +369,8 @@ def create_provider() -> LLMProvider:
         "gemini": lambda: GeminiProvider(LLM_API_KEY, LLM_MODEL),
         "deepseek": lambda: DeepSeekProvider(LLM_API_KEY, LLM_MODEL),
         "groq": lambda: GroqProvider(LLM_API_KEY, LLM_MODEL),
-        "ollama": lambda: OllamaProvider(LLM_MODEL, OLLAMA_URL),
+        "ollama": lambda: OllamaProvider(LLM_MODEL, OLLAMA_URL, LLM_API_KEY),
+        "ollama_cloud": lambda: OllamaCloudProvider(LLM_API_KEY, LLM_MODEL, OLLAMA_URL),
         "openrouter": lambda: OpenRouterProvider(LLM_API_KEY, LLM_MODEL),
     }
 
